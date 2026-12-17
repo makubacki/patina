@@ -22,6 +22,7 @@ on:
       - main
       - major
       - feature/**/*
+      - mdlint_switch_test
   pull_request:
     branches:
       - main
@@ -40,7 +41,7 @@ concurrency:
 jobs:
   ci_workflow:
     name: Run
-    uses: OpenDevicePartnership/patina-devops/.github/workflows/CiWorkflow.yml@582514461ffdc9346fbd1e606dc8f03b09d44946 # v0.3.17
+    uses: makubacki/patina-devops/.github/workflows/CiWorkflow.yml@replace_mdlint_action
     with:
       build-tasks: build,build-x64,build-aarch64,check-no-alloc-x64
       run-cargo-vet: false
