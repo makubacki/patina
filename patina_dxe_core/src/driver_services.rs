@@ -14,7 +14,9 @@ use core::ptr::NonNull;
 use patina::{
     driver,
     error::EfiError,
-    uefi::device_path::walker::{concat_device_path_to_boxed_slice, copy_device_path_to_boxed_slice},
+    uefi::device_path::walker::{
+        concat_device_path_to_boxed_slice, copy_device_path_to_boxed_slice, is_device_path_end,
+    },
 };
 
 use patina::standard::efi::{self, protocols::device_path::Protocol};
@@ -27,11 +29,13 @@ macro_rules! perf {
     };
 }
 
-fn get_bindings_for_handles(handles: Vec<efi::Handle>) -> Vec<*mut efi::protocols::driver_binding::Protocol> {
+fn get_bindings_for_handles(
+    handles: impl IntoIterator<Item = efi::Handle>,
+) -> Vec<*mut efi::protocols::driver_binding::Protocol> {
     handles
-        .iter()
+        .into_iter()
         .filter_map(|x| {
-            match PROTOCOL_DB.get_interface_for_handle(*x, efi::protocols::driver_binding::PROTOCOL_GUID) {
+            match PROTOCOL_DB.get_interface_for_handle(x, efi::protocols::driver_binding::PROTOCOL_GUID) {
                 Ok(interface) => {
                     NonNull::new(interface.cast::<efi::protocols::driver_binding::Protocol>()).map(NonNull::as_ptr)
                 }
@@ -57,7 +61,7 @@ fn get_bindings_for_image_handles(
             // SAFETY: `all_bindings` only holds driver binding interfaces returned by the protocol database.
             unsafe { (*binding).image_handle == image_handle }
         });
-        for binding in get_bindings_for_handles(Vec::from([image_handle])).into_iter().chain(by_image) {
+        for binding in get_bindings_for_handles([image_handle]).into_iter().chain(by_image) {
             if !bindings.contains(&binding) {
                 bindings.push(binding);
             }
@@ -133,7 +137,7 @@ fn get_family_override_bindings() -> Vec<*mut efi::protocols::driver_binding::Pr
     }
 
     //return the driver bindings for the values from the map in reverse order (highest versions first)
-    get_bindings_for_handles(driver_override_map.into_values().rev().collect())
+    get_bindings_for_handles(driver_override_map.into_values().rev())
 }
 
 fn get_bus_specific_override_bindings(
@@ -236,7 +240,7 @@ fn authenticate_connect(
 
 fn core_connect_single_controller(
     controller_handle: efi::Handle,
-    driver_handles: Vec<efi::Handle>,
+    driver_handles: impl IntoIterator<Item = efi::Handle>,
     remaining_device_path: Option<NonNull<Protocol>>,
 ) -> Result<(), EfiError> {
     PROTOCOL_DB.validate_handle(controller_handle)?;
@@ -317,7 +321,7 @@ fn core_connect_single_controller(
     if let Some(device_path) = remaining_device_path
         && {
             // SAFETY: caller must ensure that the pointer contained in remaining_device_path is valid if it is Some(_).
-            unsafe { (device_path.as_ptr().read_unaligned()).r#type == efi::protocols::device_path::TYPE_END }
+            unsafe { is_device_path_end(device_path.as_ptr()) }
         }
     {
         return Ok(());
@@ -354,7 +358,7 @@ fn core_connect_single_controller(
 /// The UEFI specification also requires `ConnectController()` to be called at or below `TPL_NOTIFY`.
 pub unsafe fn core_connect_controller(
     handle: efi::Handle,
-    driver_handles: Vec<efi::Handle>,
+    driver_handles: impl IntoIterator<Item = efi::Handle>,
     remaining_device_path: Option<NonNull<Protocol>>,
     recursive: bool,
 ) -> Result<(), EfiError> {
@@ -1487,6 +1491,44 @@ mod tests {
             // Verify that support was checked but start was not called
             assert_eq!(SUPPORTED_CALL_COUNT.load(Ordering::SeqCst), 1); // Since we're using mock_supported_failure
             assert_eq!(START_CALL_COUNT.load(Ordering::SeqCst), 1); // Start should never be called
+        });
+    }
+
+    #[test]
+    fn test_core_connect_single_controller_end_remaining_path_must_be_end_entire() {
+        with_locked_state(|| {
+            let controller = new_test_handle(0x1111);
+            let driver = new_test_handle(0x2222);
+            let binding = Box::leak(create_driver_binding(
+                10,
+                driver,
+                mock_supported_failure,
+                mock_start_success,
+                mock_stop_success,
+            ));
+            PROTOCOL_DB
+                .install_protocol_interface(
+                    Some(driver),
+                    efi::protocols::driver_binding::PROTOCOL_GUID,
+                    core::ptr::from_mut(binding).cast(),
+                )
+                .unwrap();
+
+            // No driver starts, so the result depends only on the remaining
+            // device path.
+            let mut end_entire = create_end_device_path();
+            let result = core_connect_single_controller(controller, vec![driver], Some(NonNull::from(&mut end_entire)));
+            assert_eq!(result, Ok(()));
+
+            // An End Instance node is followed by another instance, so it does
+            // not end the remaining device path.
+            let mut end_instance = efi::protocols::device_path::Protocol {
+                sub_type: efi::protocols::device_path::End::SUBTYPE_INSTANCE,
+                ..create_end_device_path()
+            };
+            let result =
+                core_connect_single_controller(controller, vec![driver], Some(NonNull::from(&mut end_instance)));
+            assert_eq!(result, Err(EfiError::NotFound));
         });
     }
 
